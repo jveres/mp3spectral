@@ -548,6 +548,21 @@
 const DEBUG = new URLSearchParams(location.search).get('debug') === '1';
 function dlog(...args) { if (DEBUG) console.log(...args); }
 
+// Playback remains usable when browser storage is blocked or full.
+const preferences = {
+  getItem(key) {
+    try { return localStorage.getItem(key); } catch { return null; }
+  },
+  setItem(key, value) {
+    try { localStorage.setItem(key, value); }
+    catch (error) { dlog('[storage] preference write failed', error); }
+  },
+  removeItem(key) {
+    try { localStorage.removeItem(key); }
+    catch (error) { dlog('[storage] preference removal failed', error); }
+  },
+};
+
 // ---------- WebGL Visualizer ----------
 const canvas = document.getElementById('gl');
 const gl = canvas.getContext('webgl', { antialias: false, premultipliedAlpha: false, alpha: false });
@@ -997,15 +1012,29 @@ let trailsLoading = false;
 async function initTrails(){
   if (trailsApi || trailsLoading) return;
   trailsLoading = true;
-  let THREE;
-  try { THREE = await import('three'); }
-  catch(err){ console.error('failed to load three.js for Trails Stream', err); trailsLoading = false; return; }
-  const { EffectComposer } = await import('three/addons/postprocessing/EffectComposer.js');
-  const { RenderPass     } = await import('three/addons/postprocessing/RenderPass.js');
-  const { UnrealBloomPass} = await import('three/addons/postprocessing/UnrealBloomPass.js');
-  const { ShaderPass     } = await import('three/addons/postprocessing/ShaderPass.js');
-  const { SMAAPass       } = await import('three/addons/postprocessing/SMAAPass.js');
-  const { OutputPass     } = await import('three/addons/postprocessing/OutputPass.js');
+  try {
+    trailsApi = await createTrails();
+  } catch (error) {
+    console.error('failed to initialize Trails Stream', error);
+    if (EFFECTS[curEffect].external === 'trails') useEffect(0);
+  } finally {
+    trailsLoading = false;
+  }
+}
+
+async function createTrails() {
+  await whenTabVisible();
+  const [THREE, { EffectComposer }, { RenderPass }, { UnrealBloomPass },
+    { ShaderPass }, { SMAAPass }, { OutputPass }] = await Promise.all([
+    import('three'),
+    import('three/addons/postprocessing/EffectComposer.js'),
+    import('three/addons/postprocessing/RenderPass.js'),
+    import('three/addons/postprocessing/UnrealBloomPass.js'),
+    import('three/addons/postprocessing/ShaderPass.js'),
+    import('three/addons/postprocessing/SMAAPass.js'),
+    import('three/addons/postprocessing/OutputPass.js'),
+  ]);
+  await whenTabVisible();
 
   const cfg = {
     dpr: 1.5, exposure: 3.6505, brightness: 4.0131,
@@ -1615,7 +1644,7 @@ async function initTrails(){
     reflectedTrails.attrs.color.needsUpdate = true;
   }
 
-  trailsApi = {
+  return {
     prime(){
       envBeat = Math.max(envBeat, 0.26);
       hitPulse = Math.max(hitPulse, 0.28);
@@ -1668,17 +1697,8 @@ async function initTrails(){
       palettePhase += dt * (0.008 + overall * 0.04 + accentPulse * 0.075) + beatRising * 0.018;
       applyPalette(palettePhase);
 
-      const an = Player.analyser;
-      let N = 0;
-      if (an){
-        if (!freqData || freqData.length !== an.frequencyBinCount){
-          freqData = new Uint8Array(an.frequencyBinCount);
-        }
-        an.getByteFrequencyData(freqData);
-        N = freqData.length;
-      } else if (freqData && freqData.length) {
-        N = freqData.length;
-      }
+      // The main frame already sampled the analyser for this render.
+      const N = freqData ? freqData.length : 0;
 
       if (N) {
         // Bins only color the texture; one global rhythm envelope drives motion.
@@ -1733,7 +1753,6 @@ async function initTrails(){
       composer.render();
     }
   };
-  trailsLoading = false;
 }
 
 const EFFECTS = [
@@ -1802,7 +1821,7 @@ gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 
 const trailsCanvas = document.getElementById('trails');
 
 function useEffect(i) {
-  curEffect = (i + EFFECTS.length) % EFFECTS.length;
+  curEffect = ((i % EFFECTS.length) + EFFECTS.length) % EFFECTS.length;
   const fx = EFFECTS[curEffect];
   if (fx.external === 'trails') {
     canvas.style.display = 'none';
@@ -1819,17 +1838,18 @@ function useEffect(i) {
     gl.uniform1i(e.uSpec, 0);
   }
   document.getElementById('fxName').textContent = fx.name;
-  try { localStorage.setItem('mv.fx', String(curEffect)); } catch {}
+  preferences.setItem('mv.fx', String(curEffect));
   if (fx.name !== 'Photos') {
     const el = document.getElementById('imgPath');
     if (el) el.textContent = '';
   }
 }
-const savedFx = parseInt(localStorage.getItem('mv.fx') || '0', 10);
+const savedFx = parseInt(preferences.getItem('mv.fx') || '0', 10);
 useEffect(Number.isFinite(savedFx) ? savedFx : 0);
 
 // ---------- Photos slideshow state ----------
 const Photos = {
+  generation: 0,
   list: [],         // { id, name, blob, image, tex, aspect }
   curIdx: -1,
   nextIdx: -1,
@@ -1845,9 +1865,10 @@ const Photos = {
   makeImage(blob) {
     return new Promise((res, rej) => {
       const img = new Image();
-      img.onload  = () => res(img);
-      img.onerror = rej;
-      img.src = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(blob);
+      img.onload = () => { URL.revokeObjectURL(url); res(img); };
+      img.onerror = (error) => { URL.revokeObjectURL(url); rej(error); };
+      img.src = url;
     });
   },
 
@@ -1862,9 +1883,10 @@ const Photos = {
     return tex;
   },
 
-  async addOne(rec) {
+  async addOne(rec, generation = this.generation) {
     try {
       const img = await this.makeImage(rec.blob);
+      if (generation !== this.generation) return false;
       const tex = this.makeTex(img);
       this.list.push({
         id: rec.id, name: rec.name, path: rec.path || rec.name, blob: rec.blob,
@@ -1873,40 +1895,57 @@ const Photos = {
       });
       // tick() initializes curIdx/slideStart on first call so all timestamps
       // share the render loop's time base (avoids a one-frame Ken-Burns jump)
+      return true;
     } catch (e) { console.warn('image load failed', rec && rec.name, e); }
+    return false;
   },
 
-  async loadFiles(files) {
+  async loadFiles(files, generation = this.generation) {
     const ok = /\.(jpe?g|png|webp|gif|bmp|avif)$/i;
     let added = 0;
     for (const f of files) {
+      if (generation !== this.generation) return 0;
       if (!ok.test(f.name) && !(f.type || '').startsWith('image/')) continue;
       const path = f.webkitRelativePath || f.name;
       let id = null;
       try { id = await idb.addImg({ name: f.name, path, blob: f }); } catch (e) { console.warn('img persist', e); }
-      await this.addOne({ id, name: f.name, path, blob: f });
-      added++;
+      const loaded = generation === this.generation &&
+        await this.addOne({ id, name: f.name, path, blob: f }, generation);
+      if (loaded) added++;
+      else if (id != null) await idb.delImg(id).catch(error => console.warn('image cleanup failed', error));
     }
-    return added;
+    return generation === this.generation ? added : 0;
+  },
+
+  async replaceFiles(files) {
+    const generation = await this.clear();
+    return this.loadFiles(files, generation);
   },
 
   async restore() {
+    const generation = this.generation;
     try {
       const recs = await idb.allImg();
       if (!recs || !recs.length) return;
       recs.sort((a, b) => a.id - b.id);
-      for (const rec of recs) await this.addOne(rec);
+      for (const rec of recs) {
+        if (generation !== this.generation) return;
+        await this.addOne(rec, generation);
+      }
     } catch (e) { console.warn('photos restore', e); }
   },
 
   async clear() {
+    const generation = ++this.generation;
     for (const p of this.list) try { gl.deleteTexture(p.tex); } catch {}
     this.list = [];
     this.curIdx = -1;
     this.nextIdx = -1;
     this.phase = 'idle';
     this.mix = 0;
+    this.lastTickT = null;
     try { await idb.clearImg(); } catch {}
+    return generation;
   },
 
   tick(t) {
@@ -1961,11 +2000,18 @@ gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+// Allocate once; spectrum consumers update the existing storage each frame.
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, 256, 1, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, null);
 
 function resize() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = Math.floor(canvas.clientWidth * dpr);
-  const h = Math.floor(canvas.clientHeight * dpr);
+  if (document.hidden || EFFECTS[curEffect].external) return;
+  // Both canvases fill the viewport. Avoid forcing layout to measure them.
+  const width = Math.max(1, window.innerWidth);
+  const height = Math.max(1, window.innerHeight);
+  const pixelBudget = EFFECTS[curEffect].name === 'Photos' ? Infinity : 2560 * 1440;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(pixelBudget / (width * height)));
+  const w = Math.max(1, Math.floor(width * dpr));
+  const h = Math.max(1, Math.floor(height * dpr));
   if (canvas.width !== w || canvas.height !== h) {
     canvas.width = w; canvas.height = h;
     gl.viewport(0, 0, w, h);
@@ -1982,6 +2028,7 @@ const Player = (() => {
   audio.preload = 'auto';
   let pendingSrc = 0;
   let pendingUrl = null;
+  let cancelLoad = null;
   let volume = 0.85;
   let onPlay = null, onPause = null, onEnded = null;
 
@@ -1997,6 +2044,8 @@ const Player = (() => {
   }
 
   function unloadCurrent() {
+    ++pendingSrc;
+    if (cancelLoad) cancelLoad();
     try { audio.pause(); } catch {}
     audio.removeAttribute('src');
     try { audio.load(); } catch {}
@@ -2004,7 +2053,6 @@ const Player = (() => {
   }
 
   return {
-    ensure() {},
     get analyser() { return VisualAudioAnalysis.analyser; },
     get element() { return audio; },
     get duration() { return Number.isFinite(audio.duration) ? audio.duration : 0; },
@@ -2022,8 +2070,8 @@ const Player = (() => {
     },
 
     loadBlob(blob) {
-      const myId = ++pendingSrc;
       unloadCurrent();
+      const myId = pendingSrc;
       const url = URL.createObjectURL(blob);
       pendingUrl = url;
       audio.src = url;
@@ -2042,11 +2090,13 @@ const Player = (() => {
           if (settled) return;
           settled = true;
           cleanup();
+          cancelLoad = null;
           resolve(value);
         };
         const done = () => {
           if (myId !== pendingSrc) return finish(null);
           const d = Number.isFinite(audio.duration) ? audio.duration : 0;
+          if (d <= 0) return;
           dlog('[audio] html metadata duration =', d);
           finish(d);
         };
@@ -2054,6 +2104,7 @@ const Player = (() => {
           console.warn('HTML audio load error', audio.error);
           finish(null);
         };
+        cancelLoad = () => finish(null);
         audio.addEventListener('loadedmetadata', done);
         audio.addEventListener('durationchange', done);
         audio.addEventListener('canplay', done);
@@ -2096,8 +2147,13 @@ const VisualAudioAnalysis = (() => {
   let analyser = null;
   let mode = 'offline';
   let retryTimer = 0;
-  let listenersInstalled = false;
+  let retryCount = 0;
+  let removeListeners = null;
   let warned = false;
+
+  function shouldRun() {
+    return !document.hidden && element && !element.paused;
+  }
 
   function capture(el) {
     if (!el) return null;
@@ -2121,24 +2177,43 @@ const VisualAudioAnalysis = (() => {
   }
 
   function scheduleRetry() {
-    if (retryTimer || !element) return;
+    if (retryTimer || !shouldRun()) return;
+    if (retryCount >= 10) { mode = 'offline'; return; }
+    const delay = Math.min(1000, 80 * 2 ** retryCount++);
     retryTimer = setTimeout(() => {
       retryTimer = 0;
       connect();
-    }, 80);
+    }, delay);
   }
 
   function ensureContext() {
     if (!AC) return null;
-    if (!ctx || ctx.state === 'closed') ctx = new AC();
+    if (!ctx || ctx.state === 'closed') {
+      ctx = new AC();
+      // Reconcile asynchronous suspend/resume when visibility changes quickly.
+      ctx.onstatechange = () => {
+        if (!shouldRun() || !analyser) suspend();
+        else resumeContext();
+      };
+    }
     return ctx;
   }
 
-  function resume() {
-    if (ctx && ctx.state === 'suspended') {
+  function resumeContext() {
+    if (shouldRun() && ctx && ctx.state === 'suspended') {
       const p = ctx.resume();
       if (p && typeof p.catch === 'function') p.catch(() => {});
     }
+  }
+
+  function suspend() {
+    clearRetry();
+    // This context is analysis-only; native audio playback continues.
+    if (ctx && ctx.state === 'running') ctx.suspend().catch(() => {});
+  }
+
+  function resume() {
+    if (shouldRun()) connect();
   }
 
   function makeAnalyser(c) {
@@ -2149,93 +2224,97 @@ const VisualAudioAnalysis = (() => {
   }
 
   function connect() {
+    if (!shouldRun()) return false;
     if (analyser) {
-      resume();
+      resumeContext();
       return true;
     }
-    if (!element) return false;
-    const nextStream = stream || capture(element);
-    if (!nextStream) {
-      mode = 'offline';
-      if (!warned && DEBUG) {
-        warned = true;
-        dlog('[audio] visual analysis: captureStream unavailable; using offline analysis');
-      }
-      return false;
-    }
-    stream = nextStream;
-    if (!stream.getAudioTracks || stream.getAudioTracks().length === 0) {
-      mode = 'pending';
-      scheduleRetry();
-      return false;
-    }
-    const c = ensureContext();
-    if (!c) {
-      mode = 'offline';
-      return false;
-    }
     try {
+      const nextStream = stream || capture(element);
+      if (!nextStream) {
+        mode = 'offline';
+        if (!warned && DEBUG) {
+          warned = true;
+          dlog('[audio] visual analysis: captureStream unavailable; using offline analysis');
+        }
+        return false;
+      }
+      stream = nextStream;
+      if (!stream.getAudioTracks || stream.getAudioTracks().length === 0) {
+        mode = 'pending';
+        scheduleRetry();
+        return false;
+      }
+      const c = ensureContext();
+      if (!c) {
+        mode = 'offline';
+        return false;
+      }
       const an = makeAnalyser(c);
       source = c.createMediaStreamSource(stream);
       source.connect(an);
       analyser = an;
       mode = 'capture-live';
       clearRetry();
-      resume();
+      resumeContext();
       dlog('[audio] visual analysis: live capture ready');
       return true;
     } catch (e) {
       disconnectGraph();
       mode = 'offline';
+      suspend();
       if (DEBUG) console.warn('[audio] visual analysis capture failed', e);
       return false;
     }
   }
 
   function installListeners(el) {
-    if (listenersInstalled || !el) return;
     const retry = () => {
-      if (!analyser) connect();
-      else resume();
+      retryCount = 0;
+      resume();
     };
-    el.addEventListener('loadedmetadata', retry);
-    el.addEventListener('durationchange', retry);
-    el.addEventListener('canplay', retry);
-    el.addEventListener('play', retry);
-    el.addEventListener('playing', retry);
-    listenersInstalled = true;
+    const events = ['loadedmetadata', 'durationchange', 'canplay', 'play', 'playing'];
+    for (const event of events) el.addEventListener(event, retry);
+    el.addEventListener('pause', suspend);
+    el.addEventListener('ended', suspend);
+    removeListeners = () => {
+      for (const event of events) el.removeEventListener(event, retry);
+      el.removeEventListener('pause', suspend);
+      el.removeEventListener('ended', suspend);
+    };
   }
 
   function unload() {
     clearRetry();
+    if (removeListeners) removeListeners();
+    removeListeners = null;
+    element = null;
     disconnectGraph();
+    if (stream) for (const track of stream.getTracks()) track.stop();
     stream = null;
+    retryCount = 0;
     mode = 'offline';
+    suspend();
   }
 
   return {
     get analyser() {
       if (analyser && ctx && ctx.state === 'closed') disconnectGraph();
-      return analyser;
+      return shouldRun() ? analyser : null;
     },
     get mode() { return mode; },
     attach(el, reset = false) {
       if (!el) return false;
-      if (element !== el) {
+      if (element !== el || reset) {
+        unload();
         element = el;
         installListeners(el);
-        reset = true;
-      }
-      if (reset) {
-        clearRetry();
-        disconnectGraph();
-        stream = null;
-        mode = 'offline';
       }
       return connect();
     },
     unload,
     resume,
+    suspend,
   };
 })();
 
@@ -2256,19 +2335,19 @@ const pickBtn = document.getElementById('pickBtn');
 // restores asynchronously from IndexedDB, and showing the dialog until that
 // resolves causes a visible flash. `mv.hasPlaylist` lets us decide synchronously.
 const welcomeDismissEl = document.getElementById('welcomeDismiss');
-if (localStorage.getItem('mv.hideWelcome') === '1') {
+if (preferences.getItem('mv.hideWelcome') === '1') {
   welcomeDismissEl.checked = true;
   welcome.classList.add('hidden');
 }
-if (localStorage.getItem('mv.hasPlaylist') === '1') {
+if (preferences.getItem('mv.hasPlaylist') === '1') {
   welcome.classList.add('hidden');
 }
 // The head script's pre-paint suppression has done its job — hand control
 // to the .hidden class so reopen / restore-empty paths can show the dialog.
 document.documentElement.classList.remove('welcome-suppressed');
 welcomeDismissEl.addEventListener('change', () => {
-  if (welcomeDismissEl.checked) localStorage.setItem('mv.hideWelcome', '1');
-  else localStorage.removeItem('mv.hideWelcome');
+  if (welcomeDismissEl.checked) preferences.setItem('mv.hideWelcome', '1');
+  else preferences.removeItem('mv.hideWelcome');
 });
 const welcomeSkipEl = document.getElementById('welcomeSkip');
 welcomeSkipEl.addEventListener('click', () => {
@@ -2291,7 +2370,7 @@ const curEl = document.getElementById('cur');
 const durEl = document.getElementById('dur');
 const volEl = document.getElementById('vol');
 
-const tracks = []; // { id, name, url, dur, blob }
+const tracks = []; // { id, name, dur, blob }
 
 // ---- IndexedDB persistence for the playlist ----
 const idb = (() => {
@@ -2309,8 +2388,15 @@ const idb = (() => {
           db.createObjectStore('images', { keyPath: 'id', autoIncrement: true });
         }
       };
-      req.onsuccess = () => res(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => { db.close(); dbp = null; };
+        res(db);
+      };
       req.onerror   = () => rej(req.error);
+    }).catch(error => {
+      dbp = null;
+      throw error;
     });
     return dbp;
   }
@@ -2342,9 +2428,7 @@ const idb = (() => {
 })();
 let current = -1;
 let seeking = false;
-let beatMapTrack = -1;
-let beatMapCursor = 0;
-let beatMapLastTime = 0;
+let playbackRequest = 0;
 
 function fmtTime(s) {
   if (!isFinite(s) || s < 0) return '0:00';
@@ -2373,8 +2457,8 @@ function renderPlaylist() {
   emptyEl.style.display = tracks.length ? 'none' : 'block';
   // Synchronous hint for the next page load so the welcome dialog doesn't
   // flash before the IndexedDB playlist restore resolves.
-  if (tracks.length) localStorage.setItem('mv.hasPlaylist', '1');
-  else localStorage.removeItem('mv.hasPlaylist');
+  if (tracks.length) preferences.setItem('mv.hasPlaylist', '1');
+  else preferences.removeItem('mv.hasPlaylist');
   tracks.forEach((t, i) => {
     const row = document.createElement('div');
     row.className = 'track' + (i === current ? ' active' : '');
@@ -2466,7 +2550,7 @@ function persistMeta() {
     meta[t.id] = { liked: !!t.liked, dur: t.dur || 0 };
   });
   try {
-    localStorage.setItem('mv.trackMeta', JSON.stringify({ order, meta }));
+    preferences.setItem('mv.trackMeta', JSON.stringify({ order, meta }));
   } catch (err) {
     console.warn('track meta persist failed', err);
   }
@@ -2643,17 +2727,17 @@ function parseMpegFrameHeaderAt(buf, i) {
   const srIdx = (b2 >> 2) & 0x03;
   const padding = (b2 >> 1) & 0x01;
   const channelMode = (b3 >> 6) & 0x03;
-  if (versionId === 1 || layer === 0 || bitrateIdx === 0 || bitrateIdx === 15 || srIdx === 3) return null;
+  // Only Layer III uses the MP3 bitrate tables below.
+  if (versionId === 1 || layer !== 1 || bitrateIdx === 0 || bitrateIdx === 15 || srIdx === 3) return null;
   const bitrateTable = versionId === 3 ? MP3_BITRATES_V1L3 : MP3_BITRATES_V2L3;
   const bitrate = bitrateTable[bitrateIdx] * 1000;
   const sampleRate = MP3_SAMPLERATES[versionId][srIdx];
   if (!bitrate || !sampleRate) return null;
   const versionName = versionId === 3 ? 'MPEG-1' : versionId === 2 ? 'MPEG-2' : 'MPEG-2.5';
-  const layerName = layer === 1 ? 'Layer III' : layer === 2 ? 'Layer II' : 'Layer I';
   return {
     offset: i,
     version: versionName,
-    layer: layerName,
+    layer: 'Layer III',
     bitrate,
     sampleRate,
     channelMode: MP3_CHANNEL_MODES[channelMode],
@@ -2664,7 +2748,7 @@ function parseMpegFrameHeaderAt(buf, i) {
 }
 
 function parseMpegFrame(buf, start) {
-  for (let i = start; i < buf.length - 4; i++) {
+  for (let i = start; i <= buf.length - 4; i++) {
     const frame = parseMpegFrameHeaderAt(buf, i);
     if (frame) return frame;
   }
@@ -2682,8 +2766,12 @@ function parseXingLame(buf, frame) {
   const flags = (buf[tagOff+4] << 24) | (buf[tagOff+5] << 16) | (buf[tagOff+6] << 8) | buf[tagOff+7];
   let p = tagOff + 8;
   const out = { tag, frames: null, bytes: null, vbr: tag === 'Xing', encoder: null };
-  if (flags & 0x01) { out.frames = (buf[p]<<24)|(buf[p+1]<<16)|(buf[p+2]<<8)|buf[p+3]; p += 4; }
-  if (flags & 0x02) { out.bytes  = (buf[p]<<24)|(buf[p+1]<<16)|(buf[p+2]<<8)|buf[p+3]; p += 4; }
+  const payloadSize = ((flags & 0x01) ? 4 : 0) + ((flags & 0x02) ? 4 : 0) +
+    ((flags & 0x04) ? 100 : 0) + ((flags & 0x08) ? 4 : 0);
+  if (p + payloadSize > buf.length) return null;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (flags & 0x01) { out.frames = view.getUint32(p); p += 4; }
+  if (flags & 0x02) { out.bytes = view.getUint32(p); p += 4; }
   if (flags & 0x04) p += 100; // TOC
   if (flags & 0x08) p += 4;   // quality
   // LAME tag starts at p (9 ASCII bytes like "LAME3.100")
@@ -2706,8 +2794,14 @@ async function parseMp3Metadata(blob) {
   try { id3v2 = parseId3v2(headBuf); } catch (e) { console.warn('ID3v2 parse failed', e); }
   try { id3v1 = parseId3v1(tailBuf); } catch (e) { console.warn('ID3v1 parse failed', e); }
   const frameStart = id3v2 ? id3v2.size : 0;
-  try { frame = parseMpegFrame(headBuf, frameStart); } catch (e) { console.warn('MPEG frame parse failed', e); }
-  try { xing = frame ? parseXingLame(headBuf, frame) : null; } catch (e) { console.warn('Xing/LAME parse failed', e); }
+  // Large cover art can put the first audio frame beyond the tag preview.
+  const frameBase = frameStart + 4 > headBuf.length ? frameStart : 0;
+  const frameBuf = frameBase > 0
+    ? new Uint8Array(await blob.slice(frameBase, frameBase + 64 * 1024).arrayBuffer())
+    : headBuf;
+  try { frame = parseMpegFrame(frameBuf, frameStart - frameBase); } catch (e) { console.warn('MPEG frame parse failed', e); }
+  try { xing = frame ? parseXingLame(frameBuf, frame) : null; } catch (e) { console.warn('Xing/LAME parse failed', e); }
+  if (frame) frame.offset += frameBase;
 
   let duration = null;
   if (frame) {
@@ -2740,8 +2834,10 @@ const infoModalEl = document.getElementById('infoModal');
 const infoNameEl = document.getElementById('infoName');
 const infoBodyEl = document.getElementById('infoBody');
 let infoCoverUrl = null;
+let infoRequest = 0;
 
 function closeInfoModal() {
+  ++infoRequest;
   infoModalEl.classList.remove('show');
   if (infoCoverUrl) { URL.revokeObjectURL(infoCoverUrl); infoCoverUrl = null; }
 }
@@ -2753,6 +2849,7 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && infoModa
 async function showTrackInfo(i) {
   const t = tracks[i];
   if (!t || !t.blob) return;
+  const request = ++infoRequest;
   infoNameEl.textContent = t.name;
   infoBodyEl.innerHTML = '<div class="info-empty">Reading…</div>';
   infoModalEl.classList.add('show');
@@ -2762,10 +2859,12 @@ async function showTrackInfo(i) {
   try {
     meta = await parseMp3Metadata(t.blob);
   } catch (err) {
+    if (request !== infoRequest) return;
     console.error('parseMp3Metadata failed', err);
     infoBodyEl.innerHTML = `<div class="info-empty">Failed to read file: ${escapeHtml(err && (err.message || err.name) || String(err))}</div>`;
     return;
   }
+  if (request !== infoRequest) return;
 
   const sections = [];
 
@@ -2851,33 +2950,24 @@ function lowerBound(arr, value) {
   return lo;
 }
 
-function decodeAudioBuffer(blob) {
+async function decodeAudioBuffer(blob) {
+  const buffer = await blob.arrayBuffer();
   const AC = window.AudioContext || window.webkitAudioContext;
   const OfflineAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
   const ctx = OfflineAC ? new OfflineAC(1, 1, 44100) : (AC ? new AC() : null);
-  if (!ctx) return Promise.resolve(null);
-  return blob.arrayBuffer().then(buf => new Promise((resolve) => {
-    const copy = buf.slice(0);
-    let settled = false;
-    const finish = (audioBuffer) => {
-      if (settled) return;
-      settled = true;
-      try { if (ctx.close) ctx.close(); } catch {}
-      resolve(audioBuffer || null);
-    };
-    const done = (audioBuffer) => {
-      finish(audioBuffer);
-    };
-    const fail = () => {
-      finish(null);
-    };
-    try {
-      const p = ctx.decodeAudioData(copy, done, fail);
-      if (p && typeof p.then === 'function') p.then(done, fail);
-    } catch {
-      fail();
-    }
-  }));
+  if (!ctx) return null;
+  try {
+    return await new Promise((resolve) => {
+      const done = decoded => resolve(decoded || null);
+      const fail = () => resolve(null);
+      try {
+        const pending = ctx.decodeAudioData(buffer, done, fail);
+        if (pending && typeof pending.then === 'function') pending.then(done, fail);
+      } catch { fail(); }
+    });
+  } finally {
+    if (ctx.close) await ctx.close().catch(() => {});
+  }
 }
 
 function estimateBeatMap(audioBuffer) {
@@ -3174,18 +3264,49 @@ function ensurePreviewAnalysis(track) {
   return track.proceduralPreviewAnalysis;
 }
 
+let activeAnalysis = null;
+let analysisQueue = Promise.resolve();
+
+function cancelTrackAnalysis() {
+  if (activeAnalysis) activeAnalysis.controller.abort();
+  activeAnalysis = null;
+}
+
 function ensureTrackAnalysis(track, blob) {
-  if (track.analysis || track.analysisPromise) return track.analysisPromise || Promise.resolve(track.analysis);
-  track.analysisPromise = decodeAudioBuffer(blob)
-    .then(makeTrackAnalysis)
+  if (activeAnalysis && activeAnalysis.track === track) return activeAnalysis.promise;
+  cancelTrackAnalysis();
+  if (track.analysis) return Promise.resolve(track.analysis);
+  const controller = new AbortController();
+  const { signal } = controller;
+  // decodeAudioData cannot be cancelled once started. Serialize it so rapid
+  // track changes cannot decode several full audio buffers concurrently.
+  const promise = analysisQueue
+    .then(() => whenTabVisible(signal))
+    .then(() => {
+      signal.throwIfAborted();
+      return decodeAudioBuffer(blob);
+    })
+    .then(async buffer => {
+      await whenTabVisible(signal);
+      signal.throwIfAborted();
+      return makeTrackAnalysis(buffer);
+    })
     .then(analysis => {
       track.analysis = analysis;
       track.beatMap = analysis && analysis.beatMap;
       dlog('[audio] analysis ready:', track.name, analysis ? `${analysis.frameCount} frames` : 'none');
       return analysis;
     })
-    .catch(() => null);
-  return track.analysisPromise;
+    .catch(error => {
+      if (!signal.aborted) dlog('[audio] offline analysis failed', error);
+      return null;
+    })
+    .finally(() => {
+      if (activeAnalysis && activeAnalysis.promise === promise) activeAnalysis = null;
+    });
+  activeAnalysis = { track, controller, promise };
+  analysisQueue = promise;
+  return promise;
 }
 
 function visualAnalysisForTrack(track) {
@@ -3223,13 +3344,13 @@ function addFiles(files) {
   for (const f of files) {
     const isMp3 = /\.mp3$/i.test(f.name) || f.type === 'audio/mpeg' || f.type === 'audio/mp3';
     if (!isMp3) continue;
-    const url = URL.createObjectURL(f);
-    const t = { id: null, name: f.name.replace(/\.mp3$/i, ''), url, dur: 0, blob: f, liked: false };
+    const t = { id: null, name: f.name.replace(/\.mp3$/i, ''), dur: 0, blob: f, liked: false };
     tracks.push(t);
     added.push(t);
     // Write-once {name, blob} record; assign id when known, then persist the
     // updated order/metadata to localStorage.
     idb.add({ name: t.name, blob: f }).then(id => {
+      if (!tracks.includes(t)) return idb.del(id);
       t.id = id;
       persistMeta();
     }).catch(err => console.warn('persist failed', err));
@@ -3259,11 +3380,13 @@ function sortPlaylistByName() {
 }
 
 function removeTrack(i) {
+  if (i < 0 || i >= tracks.length) return;
   const wasCurrent = i === current;
-  URL.revokeObjectURL(tracks[i].url);
   if (tracks[i].id != null) idb.del(tracks[i].id).catch(() => {});
   tracks.splice(i, 1);
   if (wasCurrent) {
+    ++playbackRequest;
+    cancelTrackAnalysis();
     Player.stop();
     if (tracks.length) {
       current = -1;
@@ -3272,6 +3395,8 @@ function removeTrack(i) {
     } else {
       current = -1;
       nowEl.textContent = '—';
+      durEl.textContent = '0:00';
+      seekEl.value = 0;
     }
   } else if (i < current) {
     current--;
@@ -3283,14 +3408,12 @@ function removeTrack(i) {
 async function playIndex(i, opts = {}) {
   if (i < 0 || i >= tracks.length) return;
   const wasDifferent = current !== i;
+  const request = ++playbackRequest;
   current = i;
   const t = tracks[i];
   const resumeAt = Number.isFinite(opts.resumeAt) ? Math.max(0, opts.resumeAt) : 0;
-  let blob = t.blob;
+  const blob = t.blob;
   if (wasDifferent) {
-    beatMapTrack = -1;
-    beatMapCursor = 0;
-    beatMapLastTime = 0;
     beatT = 999;
     beatEnv = 0;
     beatConfidence = 0;
@@ -3309,10 +3432,9 @@ async function playIndex(i, opts = {}) {
   ensurePreviewAnalysis(t);
   primeTrackReactivity();
   Player.play();
-  if (current !== i) return;
   ensureTrackAnalysis(t, blob);
   const dur = await loadPromise;
-  if (current !== i) return; // user switched while decoding
+  if (request !== playbackRequest || tracks[current] !== t) return;
   if (dur != null && dur > 0 && (!t.dur || Math.abs(t.dur - dur) > 0.5)) {
     t.dur = dur;
     persistMeta();
@@ -3366,32 +3488,33 @@ Player.setVolume(parseInt(volEl.value, 10) / 100);
 
 // Restore persisted playlist from IndexedDB on startup
 idb.all().then(records => {
-  if (!records || !records.length) {
+  if ((!records || !records.length) && !tracks.length) {
     // No saved playlist after all — clear the stale hint and, unless the user
     // opted out, reveal the welcome dialog that was pre-hidden to avoid a flash.
-    localStorage.removeItem('mv.hasPlaylist');
-    if (localStorage.getItem('mv.hideWelcome') !== '1') welcome.classList.remove('hidden');
+    preferences.removeItem('mv.hasPlaylist');
+    if (preferences.getItem('mv.hideWelcome') !== '1') welcome.classList.remove('hidden');
     return;
   }
   // Merge the write-once IDB blob records with mutable metadata (order,
   // liked, duration) from localStorage. Records with `dur`/`liked` fields
   // (saved before the localStorage split) fall back to those.
   let saved = {};
-  try { saved = JSON.parse(localStorage.getItem('mv.trackMeta') || '{}'); } catch {}
+  try { saved = JSON.parse(preferences.getItem('mv.trackMeta') || '{}'); } catch {}
+  if (!saved || typeof saved !== 'object') saved = {};
   const savedOrder = Array.isArray(saved.order) ? saved.order : [];
   const savedMeta = (saved.meta && typeof saved.meta === 'object') ? saved.meta : {};
   const orderPos = new Map(savedOrder.map((id, i) => [id, i]));
   // Saved order first (by position), then any unknown records by id.
-  records.sort((a, b) => {
+  (records || []).sort((a, b) => {
     const ap = orderPos.has(a.id) ? orderPos.get(a.id) : 1e9 + a.id;
     const bp = orderPos.has(b.id) ? orderPos.get(b.id) : 1e9 + b.id;
     return ap - bp;
   });
-  for (const rec of records) {
-    const url = URL.createObjectURL(rec.blob);
+  for (const rec of records || []) {
+    if (tracks.some(track => track.id === rec.id)) continue;
     const m = savedMeta[rec.id] || {};
     tracks.push({
-      id: rec.id, name: rec.name, url, blob: rec.blob,
+      id: rec.id, name: rec.name, blob: rec.blob,
       dur: m.dur != null ? m.dur : (rec.dur || 0),
       liked: m.liked != null ? !!m.liked : !!rec.liked,
     });
@@ -3406,7 +3529,11 @@ idb.all().then(records => {
 // full Three.js scene build — a visible delay, and the synchronous build can
 // glitch audio. initTrails() is idempotent; a later useEffect() call no-ops.
 (() => {
-  const preload = () => { dlog('[trails] preloading'); initTrails(); };
+  const preload = async () => {
+    await whenTabVisible();
+    dlog('[trails] preloading');
+    initTrails();
+  };
   if (typeof requestIdleCallback === 'function') {
     requestIdleCallback(preload, { timeout: 4000 });
   } else {
@@ -3447,9 +3574,9 @@ window.addEventListener('drop', (e) => {
 });
 
 // Toggles: shuffle, loop playlist, auto-switch effect
-let shufflePlay   = localStorage.getItem('mv.shuf') === '1';
-let loopPlaylist  = localStorage.getItem('mv.loop') === '1';
-let autoSwitchFx  = localStorage.getItem('mv.autofx')=== '1';
+let shufflePlay   = preferences.getItem('mv.shuf') === '1';
+let loopPlaylist  = preferences.getItem('mv.loop') === '1';
+let autoSwitchFx  = preferences.getItem('mv.autofx')=== '1';
 const shufBtn = document.getElementById('shuffle');
 const loopBtn = document.getElementById('loop');
 const autoBtn = document.getElementById('auto');
@@ -3459,17 +3586,17 @@ syncToggle(loopBtn, loopPlaylist);
 syncToggle(autoBtn, autoSwitchFx);
 shufBtn.addEventListener('click', () => {
   shufflePlay = !shufflePlay;
-  localStorage.setItem('mv.shuf', shufflePlay ? '1' : '0');
+  preferences.setItem('mv.shuf', shufflePlay ? '1' : '0');
   syncToggle(shufBtn, shufflePlay);
 });
 loopBtn.addEventListener('click', () => {
   loopPlaylist = !loopPlaylist;
-  localStorage.setItem('mv.loop', loopPlaylist ? '1' : '0');
+  preferences.setItem('mv.loop', loopPlaylist ? '1' : '0');
   syncToggle(loopBtn, loopPlaylist);
 });
 autoBtn.addEventListener('click', () => {
   autoSwitchFx = !autoSwitchFx;
-  localStorage.setItem('mv.autofx', autoSwitchFx ? '1' : '0');
+  preferences.setItem('mv.autofx', autoSwitchFx ? '1' : '0');
   syncToggle(autoBtn, autoSwitchFx);
 });
 
@@ -3513,7 +3640,7 @@ document.getElementById('fx').addEventListener('click', () => useEffect(curEffec
   const photosBtn = document.getElementById('photos');
   const imgInput  = document.getElementById('imgInput');
   function syncPhotosBtn() {
-    const dir = localStorage.getItem('mv.imgDir') || '';
+    const dir = preferences.getItem('mv.imgDir') || '';
     if (dir) {
       photosBtn.textContent = `Photos: ${dir}`;
       photosBtn.title = `Last loaded directory: ${dir} (click to pick, Shift-click to clear)`;
@@ -3527,7 +3654,7 @@ document.getElementById('fx').addEventListener('click', () => useEffect(curEffec
     if (e.shiftKey && Photos.list.length) {
       if (confirm(`Remove ${Photos.list.length} loaded photos?`)) {
         Photos.clear();
-        localStorage.removeItem('mv.imgDir');
+        preferences.removeItem('mv.imgDir');
         syncPhotosBtn();
       }
       return;
@@ -3543,12 +3670,11 @@ document.getElementById('fx').addEventListener('click', () => useEffect(curEffec
     const rel = files[0].webkitRelativePath || '';
     const dirName = rel.split('/')[0] || '';
     if (dirName) {
-      localStorage.setItem('mv.imgDir', dirName);
+      preferences.setItem('mv.imgDir', dirName);
       syncPhotosBtn();
     }
     // replace the previous directory's photos rather than accumulating
-    await Photos.clear();
-    const added = await Photos.loadFiles(files);
+    const added = await Photos.replaceFiles(files);
     if (added > 0) {
       const idx = EFFECTS.findIndex(x => x.name === 'Photos');
       if (idx >= 0) useEffect(idx);
@@ -3579,12 +3705,46 @@ function syncFsIcon() {
 document.addEventListener('fullscreenchange', syncFsIcon);
 document.addEventListener('webkitfullscreenchange', syncFsIcon);
 
+function whenTabVisible(signal) {
+  if (signal && signal.aborted) return Promise.reject(signal.reason);
+  if (!document.hidden) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => { cleanup(); reject(signal.reason); };
+    const onVisibility = () => {
+      if (document.hidden) return;
+      cleanup();
+      resolve();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function onTabVisible() {
+  if (document.hidden) return;
   VisualAudioAnalysis.resume();
+  if (animationFrameId === null) {
+    lastFrameT = performance.now();
+    lastRenderT = null;
+    lastUiT = -Infinity;
+    // Samples separated by a background interval are not adjacent beats.
+    beatSpecPrev = null;
+    odfFilled = odfWrite = combCounter = 0;
+    odfDtAvg = 1 / 60;
+    scheduleFrame();
+  }
   dlog('[audio] tab visible: state =', Player.state, 'analysis =', VisualAudioAnalysis.mode, 'paused =', Player.paused);
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') onTabVisible();
+  if (document.hidden) {
+    if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
+    animationFrameId = null;
+    VisualAudioAnalysis.suspend();
+  } else onTabVisible();
 });
 window.addEventListener('focus', onTabVisible);
 
@@ -3616,6 +3776,16 @@ let combPeriod = 0.48, combConfidence = 0, combCounter = 0;
 const COMB_INTERVAL = 12;
 let startupBoost = 0, startupSeedFrames = 0;
 const start = performance.now();
+const FRAME_INTERVAL = 1000 / 60;
+let animationFrameId = null;
+let lastRenderT = null;
+let lastUiT = -Infinity;
+
+function scheduleFrame() {
+  if (!document.hidden && animationFrameId === null) {
+    animationFrameId = requestAnimationFrame(frame);
+  }
+}
 
 function downsampleSpec(src, dst) {
   // src: analyser frequencyBinCount values, dst: 256
@@ -3653,10 +3823,21 @@ function primeTrackReactivity() {
   if (trailsApi && typeof trailsApi.prime === 'function') trailsApi.prime();
 }
 
-function frame() {
+function frame(now = performance.now()) {
+  animationFrameId = null;
+  // Do not depend on browser throttling: no FFT, DOM or GPU work while hidden.
+  if (document.hidden) return;
+  if (lastRenderT !== null && now - lastRenderT < FRAME_INTERVAL - 0.5) {
+    scheduleFrame();
+    return;
+  }
+  // Keep fractional frame time so 144 Hz displays do not fall to 48 fps.
+  lastRenderT = lastRenderT === null ? now : lastRenderT + FRAME_INTERVAL *
+    Math.max(1, Math.floor((now - lastRenderT + 0.5) / FRAME_INTERVAL));
   resize();
   // UI tick: progress bar + current-time label (replaces audio.timeupdate)
-  if (!seeking) {
+  if (!seeking && now - lastUiT >= 250) {
+    lastUiT = now;
     const ct = Player.currentTime;
     const d  = Player.duration;
     curEl.textContent = fmtTime(ct);
@@ -3665,6 +3846,8 @@ function frame() {
   let bass = 0, mid = 0, hi = 0, level = 0, spectralFlux = 0, waveRms = 0;
   let melodicPeak = 0, melodicEnergy = 0, melodicContrast = 0;
   const analyser = Player.analyser;
+  const needsSpectrum = programs[curEffect]?.uSpec != null;
+  const needsSpectrumData = needsSpectrum || EFFECTS[curEffect].external === 'trails';
   const activeTrack = tracks[current];
   const analysis = visualAnalysisForTrack(activeTrack);
   if (analyser) {
@@ -3734,12 +3917,9 @@ function frame() {
       spectralFlux = (flux / Math.max(1, fluxWeight)) / 255;
       beatSpecPrev.set(freqData);
     }
-    downsampleSpec(freqData, specBytes);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, specTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, 256, 1, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, specBytes);
-  } else if (analysis && Player.hasBuffer) {
-    const sample = analysis.sample(Player.currentTime, specBytes);
+    if (needsSpectrum) downsampleSpec(freqData, specBytes);
+  } else if (analysis && Player.hasBuffer && !Player.paused) {
+    const sample = analysis.sample(Player.currentTime, needsSpectrumData ? specBytes : null);
     bass = sample.bass;
     mid = sample.mid;
     hi = sample.hi;
@@ -3750,16 +3930,15 @@ function frame() {
     melodicEnergy = sample.melodicEnergy;
     melodicContrast = sample.melodicContrast;
     freqData = specBytes;
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, specTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, 256, 1, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, specBytes);
   } else {
     // idle texture
-    for (let i = 0; i < 256; i++) specBytes[i] = 0;
+    specBytes.fill(0);
     freqData = specBytes;
+  }
+  if (needsSpectrum) {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, specTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, 256, 1, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, specBytes);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.LUMINANCE, gl.UNSIGNED_BYTE, specBytes);
   }
 
   // Per-frame low-pass on the band envelopes. Higher k = more responsive.
@@ -3954,7 +4133,7 @@ function frame() {
     const renderBeat = Math.max(beatEnv, warmStart * 0.16);
     const renderHit = Math.max(beatHit, warmStart * 0.12);
     if (trailsApi) trailsApi.render(dt, smoothBass, smoothMid, smoothHi, renderBeat, renderHit, instrumentAccent, speedCue, melodicSustain);
-    requestAnimationFrame(frame);
+    scheduleFrame();
     return;
   }
   const e = programs[curEffect];
@@ -4010,9 +4189,9 @@ function frame() {
   }
 
   gl.drawArrays(gl.TRIANGLES, 0, 6);
-  requestAnimationFrame(frame);
+  scheduleFrame();
 }
-requestAnimationFrame(frame);
+scheduleFrame();
 </script>
 </body>
 </html>
