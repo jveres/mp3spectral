@@ -71,7 +71,7 @@ function playbackHarness() {
     tracks: [{name: 'a', blob: {}}, {name: 'b', blob: {}}],
     current: -1, playbackRequest: 0, autoSwitchFx: false,
     nowEl: {}, durEl: {}, beatT: 0, beatEnv: 0, beatConfidence: 0,
-    renderPlaylist() {}, persistMeta() {}, ensurePreviewAnalysis() {},
+    renderPlaylist() {}, persistMeta() {}, persistPlaybackState() {}, ensurePreviewAnalysis() {},
     primeTrackReactivity() {}, ensureTrackAnalysis() {}, fmtTime: String,
     Player: { loadBlob() { const load = deferred(); loads.push(load); return load.promise; },
       play() {}, seek(time) { seeks.push(time); }, duration: 60 },
@@ -304,4 +304,72 @@ test('a failed IndexedDB open can be retried', async () => {
   requests[1].error = new Error('second failure');
   requests[1].onerror();
   await failedAgain;
+});
+
+function playbackPersistenceHarness() {
+  const storage = new Map();
+  const restored = [];
+  const context = vm.createContext({
+    current: -1, pendingPlaybackPosition: null,
+    tracks: [{id: 10}, {id: 20}], Player: {currentTime: 47.25},
+    preferences: {getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)},
+    playIndex: async (index, options) => restored.push({index, ...options}),
+  });
+  vm.runInContext(section('function readPlaybackState()', 'function fmtTime('), context);
+  return { context, storage, restored };
+}
+
+test('reload state uses a stable track id and preserves the playback position', async () => {
+  const { context, restored } = playbackPersistenceHarness();
+  context.current = 1;
+  context.persistPlaybackState();
+  context.tracks.reverse();
+  context.current = -1;
+  await context.restorePlaybackState(context.readPlaybackState());
+  assert.deepEqual(restored, [{index: 0, resumeAt: 47.25, autoplay: false, restore: true}]);
+});
+
+test('reload restoration does not override a track the user already selected', async () => {
+  const { context, restored } = playbackPersistenceHarness();
+  context.current = 0;
+  await context.restorePlaybackState({trackId: 20, position: 30});
+  assert.deepEqual(restored, []);
+});
+
+test('missing tracks and invalid persisted values are handled without breaking playback', async () => {
+  const { context, storage, restored } = playbackPersistenceHarness();
+  for (const value of ['broken json', 'null', '{"trackId":"20"}', '{"trackId":-1}']) {
+    storage.set('mv.playback', value);
+    assert.equal(context.readPlaybackState(), null);
+  }
+  storage.set('mv.playback', '{"trackId":20,"position":-5}');
+  assert.equal(context.readPlaybackState().position, 0);
+  storage.set('mv.playback', '{"trackId":99,"position":12}');
+  await context.restorePlaybackState(context.readPlaybackState());
+  assert.deepEqual(restored, []);
+  assert.equal(storage.has('mv.playback'), false);
+});
+
+test('restoring a track loads and seeks it without autoplay or switching effects', async () => {
+  const { context, loads, seeks } = playbackHarness();
+  let plays = 0;
+  context.autoSwitchFx = true;
+  context.Player.play = () => { plays++; };
+  const restored = context.playIndex(1, {resumeAt: 30, autoplay: false, restore: true});
+  loads[0].resolve(60);
+  await restored;
+  assert.equal(plays, 0);
+  assert.deepEqual(seeks, [30]);
+  assert.equal(context.current, 1);
+  assert.equal(context.nowEl.textContent, 'b');
+});
+
+test('reloading again during metadata loading preserves the pending resume position', () => {
+  const { context } = playbackPersistenceHarness();
+  context.current = 1;
+  context.Player.currentTime = 0;
+  context.pendingPlaybackPosition = 120;
+  context.persistPlaybackState();
+  assert.equal(context.readPlaybackState().position, 120);
 });

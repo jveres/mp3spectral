@@ -61,7 +61,7 @@ function setup(hidden = false) {
     resize() { calls.resize++; },
     seeking: false, seekEl: {},
     curEl: { set textContent(value) { calls.ui++; } }, fmtTime: String,
-    visualAnalysisForTrack: () => null, beatMapPhaseAt: () => null,
+    visualAnalysisForTrack: () => null, beatMapPhaseAt: () => null, persistPlaybackState() {},
     trailsApi: { render() { calls.trails++; } },
   });
   const run = code => vm.runInContext(code, context);
@@ -344,4 +344,29 @@ test('rapid track switches never decode full audio buffers concurrently', async 
   finishFirst({});
   await Promise.all([first, second, third]);
   assert.deepEqual(decoded, ['first', 'third']);
+});
+
+test('hidden tabs stop capture tracks and returning creates only one fresh capture', () => {
+  const h = setup();
+  const captured = [];
+  h.element.captureStream = () => {
+    const track = { stopped: false, stop() { this.stopped = true; } };
+    captured.push(track);
+    return {getTracks: () => [track], getAudioTracks: () => track.stopped ? [] : [track]};
+  };
+  h.run('VisualAudioAnalysis.attach(Player.element)');
+  for (let i = 0; i < 5; i++) {
+    h.visible(false);
+    assert.equal(captured.filter(track => !track.stopped).length, 0);
+    assert.equal(h.run('VisualAudioAnalysis.analyser'), null);
+    assert.equal(h.contexts[0].state, 'suspended');
+    h.visible(true);
+    h.context.window.dispatchEvent(new Event('focus'));
+    assert.equal(captured.filter(track => !track.stopped).length, 1);
+    assert.equal(h.contexts[0].state, 'running');
+  }
+  assert.equal(captured.length, 6);
+  assert.equal(h.contexts.length, 1);
+  h.tick(17);
+  assert.equal(h.calls.fft, 1);
 });

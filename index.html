@@ -2208,7 +2208,13 @@ const VisualAudioAnalysis = (() => {
 
   function suspend() {
     clearRetry();
-    // This context is analysis-only; native audio playback continues.
+    disconnectGraph();
+    // Suspending Web Audio alone leaves captureStream copying audio frames.
+    // Stop those analysis-only tracks too; native playback is independent.
+    if (stream) for (const track of stream.getTracks()) track.stop();
+    stream = null;
+    retryCount = 0;
+    mode = 'offline';
     if (ctx && ctx.state === 'running') ctx.suspend().catch(() => {});
   }
 
@@ -2289,11 +2295,6 @@ const VisualAudioAnalysis = (() => {
     if (removeListeners) removeListeners();
     removeListeners = null;
     element = null;
-    disconnectGraph();
-    if (stream) for (const track of stream.getTracks()) track.stop();
-    stream = null;
-    retryCount = 0;
-    mode = 'offline';
     suspend();
   }
 
@@ -2429,6 +2430,38 @@ const idb = (() => {
 let current = -1;
 let seeking = false;
 let playbackRequest = 0;
+let pendingPlaybackPosition = null;
+
+function readPlaybackState() {
+  try {
+    const saved = JSON.parse(preferences.getItem('mv.playback'));
+    if (!saved || !Number.isInteger(saved.trackId) || saved.trackId <= 0) return null;
+    return {
+      trackId: saved.trackId,
+      position: Number.isFinite(saved.position) ? Math.max(0, saved.position) : 0,
+    };
+  } catch { return null; }
+}
+
+function persistPlaybackState() {
+  const track = tracks[current];
+  if (!track || track.id == null) return;
+  preferences.setItem('mv.playback', JSON.stringify({
+    trackId: track.id,
+    position: pendingPlaybackPosition ?? Player.currentTime,
+  }));
+}
+
+async function restorePlaybackState(saved) {
+  // An interaction while IndexedDB was opening takes precedence over restore.
+  if (!saved || current !== -1) return;
+  const index = tracks.findIndex(track => track.id === saved.trackId);
+  if (index < 0) {
+    preferences.removeItem('mv.playback');
+    return;
+  }
+  await playIndex(index, { resumeAt: saved.position, autoplay: false, restore: true });
+}
 
 function fmtTime(s) {
   if (!isFinite(s) || s < 0) return '0:00';
@@ -3353,6 +3386,7 @@ function addFiles(files) {
       if (!tracks.includes(t)) return idb.del(id);
       t.id = id;
       persistMeta();
+      if (tracks[current] === t) persistPlaybackState();
     }).catch(err => console.warn('persist failed', err));
   }
   if (added.length) {
@@ -3397,6 +3431,7 @@ function removeTrack(i) {
       nowEl.textContent = '—';
       durEl.textContent = '0:00';
       seekEl.value = 0;
+      preferences.removeItem('mv.playback');
     }
   } else if (i < current) {
     current--;
@@ -3412,6 +3447,7 @@ async function playIndex(i, opts = {}) {
   current = i;
   const t = tracks[i];
   const resumeAt = Number.isFinite(opts.resumeAt) ? Math.max(0, opts.resumeAt) : 0;
+  pendingPlaybackPosition = resumeAt > 0 ? resumeAt : null;
   const blob = t.blob;
   if (wasDifferent) {
     beatT = 999;
@@ -3419,7 +3455,7 @@ async function playIndex(i, opts = {}) {
     beatConfidence = 0;
   }
   nowEl.textContent = t.name;
-  if (autoSwitchFx && wasDifferent) {
+  if (autoSwitchFx && wasDifferent && !opts.restore) {
     let next = curEffect;
     if (programs.length > 1) {
       while (next === curEffect) next = Math.floor(Math.random() * programs.length);
@@ -3431,8 +3467,8 @@ async function playIndex(i, opts = {}) {
   VisualAudioAnalysis.attach(Player.element, true);
   ensurePreviewAnalysis(t);
   primeTrackReactivity();
-  Player.play();
-  ensureTrackAnalysis(t, blob);
+  if (opts.autoplay !== false) Player.play();
+  if (!opts.restore) persistPlaybackState();
   const dur = await loadPromise;
   if (request !== playbackRequest || tracks[current] !== t) return;
   if (dur != null && dur > 0 && (!t.dur || Math.abs(t.dur - dur) > 0.5)) {
@@ -3442,6 +3478,8 @@ async function playIndex(i, opts = {}) {
   }
   durEl.textContent = fmtTime(Player.duration);
   if (resumeAt > 0) Player.seek(resumeAt);
+  if (dur != null) pendingPlaybackPosition = null;
+  persistPlaybackState();
 }
 
 function togglePlay() {
@@ -3465,14 +3503,21 @@ nextBtn.addEventListener('click', () => { const n = pickNext( 1); if (n >= 0) pl
 
 Player.onPlay  = () => {
   VisualAudioAnalysis.attach(Player.element);
-  VisualAudioAnalysis.resume();
+  const track = tracks[current];
+  if (track) ensureTrackAnalysis(track, track.blob);
   playIcon.innerHTML = '<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>';
 };
-Player.onPause = () => { playIcon.innerHTML = '<path d="M8 5v14l11-7L8 5z"/>'; };
+Player.onPause = () => {
+  playIcon.innerHTML = '<path d="M8 5v14l11-7L8 5z"/>';
+  persistPlaybackState();
+};
 Player.onEnded = () => {
   const n = pickNext(1);
   if (n >= 0) playIndex(n);
 };
+Player.element.addEventListener('seeked', persistPlaybackState);
+// Lifecycle events save the latest position without background polling.
+window.addEventListener('pagehide', persistPlaybackState);
 
 seekEl.addEventListener('input',  () => { seeking = true; });
 seekEl.addEventListener('change', () => {
@@ -3487,7 +3532,8 @@ volEl.addEventListener('input', () => {
 Player.setVolume(parseInt(volEl.value, 10) / 100);
 
 // Restore persisted playlist from IndexedDB on startup
-idb.all().then(records => {
+const savedPlayback = readPlaybackState();
+idb.all().then(async records => {
   if ((!records || !records.length) && !tracks.length) {
     // No saved playlist after all — clear the stale hint and, unless the user
     // opted out, reveal the welcome dialog that was pre-hidden to avoid a flash.
@@ -3522,6 +3568,7 @@ idb.all().then(records => {
   welcome.classList.add('hidden');
   renderPlaylist();
   persistMeta();  // normalise: write metadata in the new format
+  await restorePlaybackState(savedPlayback);
 }).catch(err => console.warn('playlist restore failed', err));
 
 // Preload the Trails Stream effect during idle time so switching to it is
@@ -3741,6 +3788,7 @@ function onTabVisible() {
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    persistPlaybackState();
     if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
     animationFrameId = null;
     VisualAudioAnalysis.suspend();
