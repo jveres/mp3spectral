@@ -22,11 +22,27 @@ is included for [Cloudflare Pages](https://pages.cloudflare.com/):
 ```sh
 npx wrangler login                                   # one-time auth
 npx wrangler pages deploy . --project-name=<project> # first deploy
-npx wrangler pages deploy                            # subsequent deploys
+pnpm deploy:prod                                     # run the tests, then deploy
 ```
+
+The script deploys to the `mp3spectral` project; change the name in
+`package.json` for your own. It is not called `deploy` because `pnpm deploy` is
+a built-in command.
 
 Attach a custom domain in the Cloudflare dashboard (Workers & Pages → your
 project → Custom domains).
+
+## Development
+
+```sh
+pnpm test                # unit tests (Node 22+, no dependencies)
+pnpm version minor       # release: major | minor | patch
+```
+
+Versions follow [semantic versioning](https://semver.org/). `package.json`
+holds the version; `pnpm version` runs the tests, bumps it, copies it into the
+about panel in `index.html`, commits, and tags the commit `vX.Y.Z`. A test
+fails if the two files disagree.
 
 ## Audio
 
@@ -35,11 +51,12 @@ card / the "Drop .mp3 files anywhere" hint in the header).
 
 Playback is handled by a native `HTMLAudioElement`. The audible path never
 routes through Web Audio, so browser-level `AudioContext` output failures
-cannot silence playback. When the browser supports media-element capture, a
+cannot silence playback. When the browser supports `captureStream()`, a
 separate analyser reads a captured stream from the native element for live
 visuals without connecting that graph to speakers. If live capture is not
-available, visuals start from a quiet preview signal immediately, then switch
-to decoded time-domain analysis when it is ready.
+available (Safari, and Firefox versions with only `mozCaptureStream()`, which
+mutes the element), visuals start from a quiet preview signal immediately, then
+switch to decoded time-domain analysis when it is ready.
 
 ### Controls
 
@@ -55,7 +72,8 @@ to decoded time-domain analysis when it is ready.
 
 - **Shuffle** — random next track on Next / Prev / song end.
 - **Loop** — wrap around at the end of the playlist.
-- **Auto FX** — pick a random different effect when each new track starts.
+- **Auto FX** — pick a random different effect when each new track starts
+  (Photos only once a folder is loaded).
 
 ### Per-track
 
@@ -104,8 +122,8 @@ and other transient-poor content keeps the streams flowing.
 
 - **Photos…** button in the header opens a directory picker
   (`webkitdirectory`). All `jpg / png / webp / gif / bmp / avif` files in the
-  chosen folder are decoded, uploaded as WebGL textures, and persisted to
-  IndexedDB.
+  chosen folder are persisted to IndexedDB. Only the visible photo and the
+  next one are decoded, scaled to the screen, and held as WebGL textures.
 - Picking a new directory replaces the previous set. Shift-click the button to
   clear all loaded photos.
 - Each slide is shown for ~8s with a smooth **Ken Burns auto-pan**: the cover
@@ -124,9 +142,9 @@ and other transient-poor content keeps the streams flowing.
 
 On first visit a welcome dialog gives a brief overview. **Don't show this
 again** stores an opt-out in `localStorage`; **Skip for now** dismisses it for
-the session only. The **ⓘ** button next to the brand reopens it any
-time as an about panel (the opt-out checkbox is hidden in that mode). To avoid
-a flash before the IndexedDB playlist restore resolves, the dialog is
+the session only. The **ⓘ** button next to the brand reopens it any time as an
+about panel (the opt-out checkbox is hidden in that mode). Both show the app
+version. To avoid a flash before the IndexedDB playlist restore resolves, the dialog is
 suppressed synchronously when a saved playlist exists.
 
 ## Idle UI
@@ -134,6 +152,15 @@ suppressed synchronously when a saved playlist exists.
 The cursor and UI panels fade out after ~2.5s of no input (mouse, keys, wheel,
 touch). Any movement or keypress brings them back. The fade-out is suspended
 while dragging a playlist row so the HUD stays visible mid-reorder.
+
+## Resource use
+
+- Rendering and analysis stop while the tab is hidden, and run at 30 fps while
+  playback is paused (Photos stays at 60 fps).
+- Shaders compile, and the Trails Stream scene is built, the first time an
+  effect is shown. Leaving Trails Stream or Photos frees its large GPU buffers.
+- Decoded analysis runs at 22 kHz. Files over 24 MB skip it when live capture
+  is available, since it only refines beat timing there.
 
 ## Persistence
 
@@ -145,6 +172,8 @@ while dragging a playlist row so the HUD stays visible mid-reorder.
   `localStorage` (`mv.trackMeta`: `{ order: [ids…], meta: { id: {liked, dur} } }`).
   Keeping mutable metadata out of the blob records is what makes reorders and
   likes safe. On restore the write-once blob records are merged with this.
+- **Playback** — the current track and position are in `localStorage`
+  (`mv.playback`) and restored, paused, on reload.
 - **Photos** — image Blobs and relative paths live in IndexedDB
   (`mvDB.images`). Survives reloads. Last-picked directory name is in
   `localStorage` (`mv.imgDir`).

@@ -70,8 +70,8 @@ function playbackHarness() {
   const context = vm.createContext({
     tracks: [{name: 'a', blob: {}}, {name: 'b', blob: {}}],
     current: -1, playbackRequest: 0, autoSwitchFx: false,
-    nowEl: {}, durEl: {}, beatT: 0, beatEnv: 0, beatConfidence: 0,
-    renderPlaylist() {}, persistMeta() {}, persistPlaybackState() {}, ensurePreviewAnalysis() {},
+    nowEl: {}, durEl: {}, beatEnv: 0, beatConfidence: 0,
+    syncPlaylist() {}, persistMeta() {}, persistPlaybackState() {}, ensurePreviewAnalysis() {},
     primeTrackReactivity() {}, ensureTrackAnalysis() {}, fmtTime: String,
     Player: { loadBlob() { const load = deferred(); loads.push(load); return load.promise; },
       play() {}, seek(time) { seeks.push(time); }, duration: 60 },
@@ -120,37 +120,94 @@ test('removing a track before its insert finishes also removes the persisted rec
 });
 
 function photoHarness() {
-  const images = [], revoked = [], deleted = [];
+  const images = [], revoked = [], deleted = [], textures = new Set();
+  let nextTexture = 0;
   const context = vm.createContext({
-    console: quietConsole,
-    Image: class { constructor() { images.push(this); } },
+    console: quietConsole, window: { devicePixelRatio: 1 }, screen: { width: 1000, height: 500 },
+    imgPathEl: {}, canvases: [],
+    document: { createElement() {
+      const canvas = { getContext: () => ({ drawImage(img, x, y, w, h) { context.canvases.push([w, h]); } }) };
+      return canvas;
+    } },
+    Image: class {
+      naturalWidth = 4000; naturalHeight = 3000;
+      constructor() { images.push(Object.assign(this, deferred())); }
+      decode() { return this.promise; }
+    },
     URL: { createObjectURL: () => `blob:${images.length}`, revokeObjectURL: url => revoked.push(url) },
-    idb: { clearImg: async () => {}, delImg: async id => deleted.push(id) },
-    gl: new Proxy({}, {get: () => () => {}}),
+    idb: { clearImg: async () => {}, delImg: async id => deleted.push(id), addImg: async () => 1 },
+    gl: new Proxy({}, {get: (_, key) => {
+      if (key === 'createTexture') return () => { textures.add(++nextTexture); return nextTexture; };
+      if (key === 'deleteTexture') return tex => textures.delete(tex);
+      if (key === 'getParameter') return () => 4096;
+      return () => {};
+    }}),
   });
   vm.runInContext(section('const Photos =', '// Deferred so that'), context);
-  return { photos: vm.runInContext('Photos', context), images, revoked, deleted, context };
+  return { photos: vm.runInContext('Photos', context), images, revoked, deleted, textures, context };
 }
 
 test('photo URLs are revoked after both successful and failed image decoding', async () => {
   const { photos, images, revoked } = photoHarness();
   const success = photos.makeImage({});
-  images[0].onload();
+  images[0].resolve();
   assert.equal(await success, images[0]);
   const failure = photos.makeImage({});
   const rejection = assert.rejects(failure, /invalid image/);
-  images[1].onerror(new Error('invalid image'));
+  images[1].reject(new Error('invalid image'));
   await rejection;
   assert.deepEqual(revoked, ['blob:1', 'blob:2']);
 });
 
-test('clearing photos prevents an in-flight image from repopulating the slideshow', async () => {
-  const { photos, images } = photoHarness();
-  const pending = photos.addOne({name: 'old', blob: {}});
+test('clearing photos discards an in-flight decode', async () => {
+  const { photos, images, textures } = photoHarness();
+  await photos.loadFiles([{name: 'old.jpg'}]);
+  photos.tick(0);
+  assert.equal(images.length, 1);
   await photos.clear();
-  images[0].onload();
-  assert.equal(await pending, false);
+  images[0].resolve();
+  await flush();
   assert.equal(photos.list.length, 0);
+  assert.equal(photos.next, null);
+  assert.equal(textures.size, 0);
+});
+
+test('a slideshow never holds more than two decoded photos and frees them on release', async () => {
+  const { photos, images, textures, context } = photoHarness();
+  await photos.loadFiles(['a', 'b', 'c', 'd'].map(name => ({name: `${name}.jpg`})));
+  assert.equal(images.length, 0); // importing decodes nothing
+  const shown = [];
+  for (let t = 0; t < 45; t += 0.5) {
+    photos.tick(t);
+    images.forEach(image => image.resolve());
+    await flush();
+    assert.ok(textures.size <= 2);
+    if (photos.current && shown.at(-1) !== photos.current.rec.path) shown.push(photos.current.rec.path);
+  }
+  assert.deepEqual(shown.slice(0, 5), ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg', 'a.jpg']);
+  assert.deepEqual(context.canvases[0], [1000, 750]); // 12 MP scaled to cover the screen
+  const path = photos.current.rec.path;
+  photos.release();
+  assert.equal(textures.size, 0);
+  photos.tick(100);
+  images.forEach(image => image.resolve());
+  await flush();
+  photos.tick(100.1);
+  assert.equal(photos.current.rec.path, path); // resumes from the same photo
+});
+
+test('undecodable photos are skipped without stalling the slideshow', async () => {
+  const { photos, images } = photoHarness();
+  await photos.loadFiles([{name: 'broken.jpg'}, {name: 'good.jpg'}]);
+  photos.tick(0);
+  images[0].reject(new Error('invalid image'));
+  await flush();
+  photos.tick(0.1);
+  images[1].resolve();
+  await flush();
+  photos.tick(0.2);
+  assert.equal(photos.current.rec.path, 'good.jpg');
+  assert.equal(photos.list.length, 1);
 });
 
 test('clearing photos cancels a pending restore before it decodes images', async () => {
@@ -236,7 +293,7 @@ test('metadata requests cannot overwrite a newer dialog or publish after close',
     parseMp3Metadata() { const request = deferred(); pending.push(request); return request.promise; },
     fmtBytes: String, renderInfoRows: JSON.stringify, escapeHtml: String,
   });
-  vm.runInContext(section('const infoModalEl =', 'function lowerBound('), context);
+  vm.runInContext(section('const infoModalEl =', 'async function decodeAudioBuffer('), context);
   const first = context.showTrackInfo(0), second = context.showTrackInfo(1);
   pending[1].resolve({fileSize: 2});
   await second;
@@ -274,6 +331,59 @@ test('Xing fields are unsigned and truncated payloads are rejected', () => {
   const frame = {offset: 0, channels: 2, mpegVersionId: 3};
   assert.equal(parser.parseXingLame(data, frame).bytes, 0x80000000);
   assert.equal(parser.parseXingLame(data.subarray(0, 46), frame), null);
+});
+
+test('cover art larger than 256 KB is read along with the frames after it', async () => {
+  const parser = metadataHarness();
+  const frame = (id, body) => {
+    const head = Buffer.alloc(10);
+    head.write(id);
+    head.writeUInt32BE(body.length, 4);
+    return Buffer.concat([head, body]);
+  };
+  const picture = Buffer.alloc(400000, 7);
+  const frames = Buffer.concat([
+    frame('APIC', Buffer.concat([Buffer.from('\0image/png\0\x03cover\0', 'latin1'), picture])),
+    frame('TIT2', Buffer.concat([Buffer.from([1, 0xff, 0xfe]), Buffer.from('Título\0', 'utf16le')])),
+    frame('COMM', Buffer.from('\0engdesc\0hello', 'latin1')),
+  ]);
+  const n = frames.length;
+  const header = Buffer.from([0x49, 0x44, 0x33, 3, 0, 0, n >> 21 & 0x7f, n >> 14 & 0x7f, n >> 7 & 0x7f, n & 0x7f]);
+  const { id3v2 } = await parser.parseMp3Metadata(new Blob([header, frames]));
+  assert.equal(id3v2.picture.mime, 'image/png');
+  assert.equal(id3v2.picture.data.length, picture.length);
+  assert.equal(id3v2.frames.TIT2, 'Título');
+  assert.equal(id3v2.frames.COMM, 'hello');
+});
+
+test('VBR files report their average bitrate, not that of the first frame', async () => {
+  const parser = metadataHarness();
+  const data = Buffer.alloc(100000);
+  data.set([0xff, 0xfb, 0x90, 0]); // the first frame claims 128 kbps
+  data.write('Xing', 36);
+  data.writeUInt32BE(3, 40);
+  data.writeUInt32BE(1000, 44);
+  data.writeUInt32BE(800000, 48);
+  const { bitrate, duration } = await parser.parseMp3Metadata(new Blob([data]));
+  assert.equal(Math.round(duration), 26);
+  assert.equal(Math.round(bitrate / 1000), 245);
+});
+
+test('beat estimation finds the same tempo and phase at both decode rates', () => {
+  const context = vm.createContext({});
+  vm.runInContext(section('function estimateBeatMap(', 'const ANALYSIS_FPS'), context);
+  for (const sampleRate of [22050, 44100]) {
+    const samples = new Float32Array(sampleRate * 30);
+    for (let i = 0; i < samples.length; i++) {
+      const t = i / sampleRate;
+      samples[i] = 0.8 * Math.sin(2 * Math.PI * 55 * t) * Math.exp(-12 * (t % 0.5));
+    }
+    const map = context.estimateBeatMap({ length: samples.length, sampleRate, duration: 30,
+      numberOfChannels: 1, getChannelData: () => samples });
+    assert.ok(Math.abs(map.period - 0.5) < 0.011, `period ${map.period} at ${sampleRate}`);
+    const phase = map.offset % 0.5;
+    assert.ok(Math.min(phase, 0.5 - phase) < 0.05, `offset ${map.offset} at ${sampleRate}`);
+  }
 });
 
 test('large ID3 tags do not hide the first audio frame from the metadata reader', async () => {
@@ -335,6 +445,29 @@ test('reload restoration does not override a track the user already selected', a
   context.current = 0;
   await context.restorePlaybackState({trackId: 20, position: 30});
   assert.deepEqual(restored, []);
+});
+
+test('a finished track is restored from its start', () => {
+  const { context } = playbackPersistenceHarness();
+  context.current = 0;
+  context.Player.ended = true;
+  context.persistPlaybackState();
+  assert.equal(context.readPlaybackState().position, 0);
+});
+
+test('removing the current track only autoplays the next one if it was playing', () => {
+  for (const paused of [true, false]) {
+    const played = [];
+    const context = vm.createContext({
+      tracks: [{id: 1}, {id: 2}], current: 0, playbackRequest: 0,
+      idb: { del: async () => {} }, Player: { paused, stop() { this.paused = true; } },
+      cancelTrackAnalysis() {}, syncPlayIcon() {}, renderPlaylist() {}, persistMeta() {},
+      playIndex: (i, opts) => played.push([i, opts.autoplay]),
+    });
+    vm.runInContext(section('function removeTrack(', 'async function playIndex('), context);
+    context.removeTrack(0);
+    assert.deepEqual(played, [[0, !paused]]);
+  }
 });
 
 test('missing tracks and invalid persisted values are handled without breaking playback', async () => {

@@ -158,6 +158,29 @@ for (const refreshRate of [60, 120, 144, 240]) {
   });
 }
 
+test('paused playback halves the frame rate, except for the photo pan', () => {
+  for (const [name, frames] of [['Kali', 30], ['Photos', 60]]) {
+    const h = setup();
+    h.context.Player.paused = true;
+    h.context.EFFECTS[0] = { name };
+    h.context.Photos = { tick() {}, current: null };
+    let ticks = 0;
+    h.context.resize = () => { ticks++; };
+    for (let i = 0; i < 60; i++) h.tick(i * 1000 / 60);
+    assert.equal(ticks, frames);
+  }
+});
+
+test('analysis never uses the Firefox capture method that silences playback', () => {
+  const h = setup();
+  let captured = 0;
+  h.element.captureStream = undefined;
+  h.element.mozCaptureStream = () => { captured++; };
+  h.run('VisualAudioAnalysis.attach(Player.element)');
+  assert.equal(captured, 0);
+  assert.equal(h.run('VisualAudioAnalysis.mode'), 'offline');
+});
+
 test('Trails uses the same visibility lifecycle without duplicate render loops', () => {
   const h = setup();
   h.context.EFFECTS[0] = { external: 'trails' };
@@ -234,6 +257,7 @@ test('live analysis uploads spectrum only when the shader uses it', () => {
 test('procedural visuals respect the pixel budget while Photos keeps Retina resolution', () => {
   const h = setup();
   Object.assign(h.context.window, { innerWidth: 1920, innerHeight: 1080, devicePixelRatio: 2 });
+  h.context.MAX_EFFECT_PIXELS = 2560 * 1440;
   h.run(section('function resize()', "window.addEventListener('resize', resize)"));
   h.run('resize()');
   assert.equal(h.context.canvas.width, 2560);
